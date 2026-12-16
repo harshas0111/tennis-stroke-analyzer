@@ -1,5 +1,5 @@
-streamlit
-langchain
-langchain-core
-langchain-groq
-streamlit-mic-recorder
+﻿streamlit
+opencv-python-headless
+mediapipe
+numpy
+imageio[ffmpeg]

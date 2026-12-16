@@ -4,5 +4,12 @@
         "${workspaceFolder}/.venv/Lib/site-packages"
     ],
     "python.analysis.indexing": true,
-    "python.terminal.useEnvFile": true
+    "python.terminal.useEnvFile": true,
+    "python-envs.pythonProjects": [
+        {
+            "path": "tennis_input.py",
+            "envManager": "ms-python.python:venv",
+            "packageManager": "ms-python.python:pip"
+        }
+    ]
 }
