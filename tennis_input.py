@@ -8,6 +8,7 @@ import tempfile
 import os
 import urllib.request
 import subprocess
+import gc
 
 # 1. Page Configuration & Custom Styling
 st.set_page_config(page_title="CourtVision AI | Stroke-by-Stroke Analysis", page_icon="🎾", layout="wide")
@@ -26,30 +27,11 @@ st.markdown("""
     </style>
 """, unsafe_allow_html=True)
 
-# 2. Automatic Model Download (with Fallback Mirror)
+# 2. Load Bundled Model
 MODEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pose_landmarker_lite.task")
-MODEL_URLS = [
-    "https://googleapis.com",
-    "https://huggingface.co"
-]
 
-@st.cache_resource
-def ensure_model_exists():
-    if os.path.exists(MODEL_PATH) and os.path.getsize(MODEL_PATH) > 1_000_000:
-        return True
-    for url in MODEL_URLS:
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=30) as response, open(MODEL_PATH, "wb") as out_file:
-                out_file.write(response.read())
-            if os.path.exists(MODEL_PATH) and os.path.getsize(MODEL_PATH) > 1_000_000:
-                return True
-        except Exception:
-            continue
-    return False
-
-if not ensure_model_exists():
-    st.error("Model file `pose_landmarker_lite.task` missing. Please check your internet connection.")
+if not os.path.exists(MODEL_PATH) or os.path.getsize(MODEL_PATH) < 1_000_000:
+    st.error("Model file `pose_landmarker_lite.task` missing or incomplete in repository.")
     st.stop()
 
 # 3. Biomechanics & Visual Line Helpers
@@ -60,7 +42,6 @@ POSE_CONNECTIONS = [
 ]
 
 def calculate_angle(a, b, c):
-    """Calculates the angle (in degrees) at vertex b given three (x, y) points."""
     a, b, c = np.array(a), np.array(b), np.array(c)
     radians = np.arctan2(c[1] - b[1], c[0] - b[0]) - np.arctan2(a[1] - b[1], a[0] - b[0])
     angle = np.abs(radians * 180.0 / np.pi)
@@ -77,28 +58,24 @@ def draw_analysis_lines(frame, landmarks, width, height, knee_angle, elbow_angle
         cx, cy = int(lm.x * width), int(lm.y * height)
         points[idx] = (cx, cy)
 
-    # Draw Swing Path Trail (Wrist Trajectory Line)
     if len(wrist_trail) > 1:
         for i in range(1, len(wrist_trail)):
             thickness = max(1, int((i / len(wrist_trail)) * 4))
             cv2.line(frame, wrist_trail[i - 1], wrist_trail[i], (0, 215, 255), thickness, cv2.LINE_AA)
 
-    # Draw Hip & Shoulder Alignment Reference Lines
     if 23 in points and 24 in points:
         hip_y = int((points[23][1] + points[24][1]) / 2)
         cv2.line(frame, (points[23][0] - 60, hip_y), (points[24][0] + 60, hip_y), (255, 200, 0), 2, cv2.LINE_AA)
 
-    # Draw Skeleton Bones
     for start_idx, end_idx in POSE_CONNECTIONS:
         if start_idx in points and end_idx in points:
             line_color = (255, 255, 255)
             if (start_idx, end_idx) in [(12, 14), (14, 16), (11, 13), (13, 15)] and elbow_angle > 172:
-                line_color = (0, 69, 255)  # Highlight over-extended arm line in red-orange
+                line_color = (0, 69, 255)
             elif (start_idx, end_idx) in [(24, 26), (26, 28), (23, 25), (25, 27)] and knee_angle > 165:
-                line_color = (0, 140, 255)  # Highlight stiff leg line in orange
+                line_color = (0, 140, 255)
             cv2.line(frame, points[start_idx], points[end_idx], line_color, 3, cv2.LINE_AA)
 
-    # Draw Joint Nodes
     for idx in range(11, 29):
         if idx in points:
             node_color = (0, 255, 127)
@@ -109,12 +86,11 @@ def draw_analysis_lines(frame, landmarks, width, height, knee_angle, elbow_angle
             cv2.circle(frame, points[idx], 6, node_color, -1, cv2.LINE_AA)
             cv2.circle(frame, points[idx], 7, (15, 23, 42), 1, cv2.LINE_AA)
 
-    # Top-Left Telemetry & Live Coaching Banner
     overlay = frame.copy()
     cv2.rectangle(overlay, (15, 15), (710, 155), (15, 23, 42), -1)
     cv2.addWeighted(overlay, 0.80, frame, 0.20, 0, frame)
 
-    stroke_label = f"STROKE #{stroke_num}" if stroke_num > 0 else "READY POSITION"
+    stroke_label = f"STROKE #{stroke_num}" if stroke_num > 0 else "ACTIVE RALLY"
     cv2.putText(
         frame,
         f"720p @ 60 FPS | {stroke_label} | Knee: {int(knee_angle)} deg | Elbow: {int(elbow_angle)} deg",
@@ -134,13 +110,12 @@ def draw_analysis_lines(frame, landmarks, width, height, knee_angle, elbow_angle
             )
 
 def convert_to_browser_h264(raw_path, final_path):
-    """Encodes video to web-friendly H.264 MP4 so browsers play it smoothly."""
     try:
         import imageio_ffmpeg
         ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
         cmd = [
             ffmpeg_exe, "-y", "-i", raw_path,
-            "-vcodec", "libx264", "-pix_fmt", "yuv420p", "-preset", "fast",
+            "-vcodec", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast",
             final_path
         ]
         subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
@@ -149,7 +124,6 @@ def convert_to_browser_h264(raw_path, final_path):
         return False
 
 def generate_stroke_commentary(knee_angle, elbow_angle, shoulder_turn_ok, stroke_type):
-    """Generates specific coaching comments and corrective actions for a single stroke."""
     comments = []
     drills = []
     deductions = 0
@@ -181,7 +155,7 @@ def generate_stroke_commentary(knee_angle, elbow_angle, shoulder_turn_ok, stroke
 
     return score, comments, drills
 
-# 4. Main Video Processing & Per-Stroke Analysis Pipeline
+# 4. Low-Memory Streaming Video Analysis Pipeline
 def analyze_video_by_stroke(input_path, dominant_hand, stroke_type, progress_bar):
     cap = cv2.VideoCapture(input_path)
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 1
@@ -209,12 +183,11 @@ def analyze_video_by_stroke(input_path, dominant_hand, stroke_type, progress_bar
         min_tracking_confidence=0.5
     )
 
-    frame_records = []
+    metrics_log = []      # Lightweight numbers only (zero raw images in RAM)
+    compressed_snaps = {} # JPEG bytes for sampled frames
     wrist_trail = []
     prev_wrist = None
-    velocities = []
 
-    # Pass 1: Extract Pose Landmarks & Wrist Velocity per Frame
     with vision.PoseLandmarker.create_from_options(options) as landmarker:
         frame_idx = 0
         while cap.isOpened():
@@ -223,7 +196,7 @@ def analyze_video_by_stroke(input_path, dominant_hand, stroke_type, progress_bar
                 break
 
             frame_idx += 1
-            progress_bar.progress(min((frame_idx / total_frames) * 0.65, 0.65))
+            progress_bar.progress(min((frame_idx / total_frames) * 0.85, 0.85))
 
             resized = cv2.resize(frame, (target_width, target_height), interpolation=cv2.INTER_AREA)
             rgb_frame = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
@@ -232,21 +205,16 @@ def analyze_video_by_stroke(input_path, dominant_hand, stroke_type, progress_bar
             timestamp_ms = int((frame_idx / target_fps) * 1000)
             result = landmarker.detect_for_video(mp_image, timestamp_ms)
 
-            record = {
-                "frame_idx": frame_idx,
-                "time_sec": (frame_idx - 1) / orig_fps,
-                "image": resized,
-                "landmarks": None,
-                "velocity": 0.0,
-                "knee_angle": 150.0,
-                "elbow_angle": 155.0,
-                "shoulder_turn_ok": True,
-                "cues": []
-            }
+            annotated = resized
+            velocity = 0.0
+            knee_angle = 150.0
+            elbow_angle = 155.0
+            shoulder_turn_ok = True
+            has_pose = False
 
             if result.pose_landmarks:
+                has_pose = True
                 landmarks = result.pose_landmarks[0]
-                record["landmarks"] = landmarks
 
                 def get_coords(idx):
                     return [landmarks[idx].x * target_width, landmarks[idx].y * target_height]
@@ -273,28 +241,51 @@ def analyze_video_by_stroke(input_path, dominant_hand, stroke_type, progress_bar
                 if not shoulder_turn_ok:
                     cues.append("Coil shoulders sideways earlier")
 
-                record["knee_angle"] = knee_angle
-                record["elbow_angle"] = elbow_angle
-                record["shoulder_turn_ok"] = shoulder_turn_ok
-                record["cues"] = cues
-                record["wrist_pt"] = (int(wrist[0]), int(wrist[1]))
+                wrist_trail.append((int(wrist[0]), int(wrist[1])))
+                if len(wrist_trail) > 18:
+                    wrist_trail.pop(0)
 
                 if prev_wrist is not None:
-                    dist = np.linalg.norm(np.array(wrist) - np.array(prev_wrist))
-                    record["velocity"] = dist
+                    velocity = float(np.linalg.norm(np.array(wrist) - np.array(prev_wrist)))
                 prev_wrist = wrist
 
-            velocities.append(record["velocity"])
-            frame_records.append(record)
+                draw_analysis_lines(
+                    annotated, landmarks, target_width, target_height,
+                    knee_angle, elbow_angle, 0, cues, wrist_trail
+                )
+            else:
+                wrist_trail.clear()
+
+            # Stream directly to disk video file
+            out.write(annotated)
+
+            # Save compressed JPEG bytes every 5th frame (~40 KB instead of 2.7 MB raw)
+            if frame_idx % 5 == 0:
+                ok, buf = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+                if ok:
+                    compressed_snaps[frame_idx - 1] = buf.tobytes()
+
+            metrics_log.append({
+                "idx": frame_idx - 1,
+                "time_sec": (frame_idx - 1) / orig_fps,
+                "has_pose": has_pose,
+                "velocity": velocity,
+                "knee_angle": knee_angle,
+                "elbow_angle": elbow_angle,
+                "shoulder_turn_ok": shoulder_turn_ok
+            })
 
     cap.release()
+    out.release()
+    gc.collect()
 
-    # Pass 2: Segment Individual Strokes from Wrist Velocity Peaks
+    # Segment Individual Strokes from Lightweight Metrics Log
     strokes = []
+    velocities = [m["velocity"] for m in metrics_log]
     if len(velocities) > 5:
         smooth_vel = np.convolve(velocities, np.ones(5) / 5, mode='same')
         vel_threshold = max(14.0, np.percentile(smooth_vel, 75))
-        min_gap_frames = int(orig_fps * 0.9)  # At least 0.9s between distinct strokes
+        min_gap_frames = int(orig_fps * 0.9)
 
         peak_indices = []
         for i in range(2, len(smooth_vel) - 2):
@@ -306,96 +297,51 @@ def analyze_video_by_stroke(input_path, dominant_hand, stroke_type, progress_bar
                 if not peak_indices or (i - peak_indices[-1]) >= min_gap_frames:
                     peak_indices.append(i)
 
-        # Fallback: treat whole clip as 1 stroke if player is detected
-        if not peak_indices and any(r["landmarks"] is not None for r in frame_records):
-            valid_indices = [i for i, r in enumerate(frame_records) if r["landmarks"] is not None]
+        if not peak_indices and any(m["has_pose"] for m in metrics_log):
+            valid_indices = [m["idx"] for m in metrics_log if m["has_pose"]]
             peak_indices = [valid_indices[len(valid_indices) // 2]]
 
         window_half = int(orig_fps * 0.45)
         for s_num, p_idx in enumerate(peak_indices, start=1):
             start_i = max(0, p_idx - window_half)
-            end_i = min(len(frame_records) - 1, p_idx + window_half)
-            window_recs = [r for r in frame_records[start_i:end_i + 1] if r["landmarks"] is not None]
-
+            end_i = min(len(metrics_log) - 1, p_idx + window_half)
+            window_recs = [m for m in metrics_log[start_i:end_i + 1] if m["has_pose"]]
             if not window_recs:
                 continue
 
-            peak_rec = frame_records[p_idx] if frame_records[p_idx]["landmarks"] else window_recs[len(window_recs) // 2]
-            avg_knee = np.mean([r["knee_angle"] for r in window_recs])
-            avg_elbow = np.mean([r["elbow_angle"] for r in window_recs])
-            turn_ratio = np.mean([1.0 if r["shoulder_turn_ok"] else 0.0 for r in window_recs])
+            avg_knee = float(np.mean([r["knee_angle"] for r in window_recs]))
+            avg_elbow = float(np.mean([r["elbow_angle"] for r in window_recs]))
+            turn_ratio = float(np.mean([1.0 if r["shoulder_turn_ok"] else 0.0 for r in window_recs]))
 
             score, comments, drills = generate_stroke_commentary(
                 avg_knee, avg_elbow, turn_ratio >= 0.5, stroke_type
             )
 
+            # Find closest saved JPEG snapshot for this stroke's impact frame
+            closest_snap_idx = min(compressed_snaps.keys(), key=lambda k: abs(k - p_idx)) if compressed_snaps else None
+
             strokes.append({
                 "stroke_num": s_num,
-                "start_frame": start_i,
-                "end_frame": end_i,
-                "impact_frame": p_idx,
-                "timestamp": format_timestamp(peak_rec["time_sec"]),
+                "timestamp": format_timestamp(metrics_log[p_idx]["time_sec"]),
                 "knee_angle": avg_knee,
                 "elbow_angle": avg_elbow,
                 "turn_ok": turn_ratio >= 0.5,
                 "score": score,
                 "comments": comments,
-                "drills": drills
+                "drills": drills,
+                "impact_jpeg": compressed_snaps.get(closest_snap_idx)
             })
 
-    # Pass 3: Render Lines, Stroke Labels & Write 720p @ 60 FPS Video
-    key_frames = []
-    total_recs = max(1, len(frame_records))
-
-    for idx, rec in enumerate(frame_records):
-        progress_bar.progress(min(0.65 + ((idx + 1) / total_recs) * 0.35, 1.0))
-        annotated = rec["image"].copy()
-
-        # Find which stroke this frame belongs to
-        current_stroke = 0
-        for s in strokes:
-            if s["start_frame"] <= idx <= s["end_frame"]:
-                current_stroke = s["stroke_num"]
-                break
-
-        if rec["landmarks"] is not None:
-            if "wrist_pt" in rec:
-                wrist_trail.append(rec["wrist_pt"])
-                if len(wrist_trail) > 18:
-                    wrist_trail.pop(0)
-
-            draw_analysis_lines(
-                annotated,
-                rec["landmarks"],
-                target_width,
-                target_height,
-                rec["knee_angle"],
-                rec["elbow_angle"],
-                current_stroke,
-                rec["cues"],
-                wrist_trail
-            )
-        else:
-            wrist_trail.clear()
-
-        out.write(annotated)
-        rec["annotated_rgb"] = cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB)
-
-        if idx % 3 == 0:
-            key_frames.append((idx + 1, rec["annotated_rgb"]))
-
-    out.release()
-
-    # Attach annotated impact snapshot to each stroke entry
-    for s in strokes:
-        s["impact_image"] = frame_records[s["impact_frame"]]["annotated_rgb"]
-
+    progress_bar.progress(0.92)
     if convert_to_browser_h264(raw_out, final_out):
         os.remove(raw_out)
         playable_path = final_out
     else:
         os.remove(final_out)
         playable_path = raw_out
+
+    progress_bar.progress(1.0)
+    key_frames = [(k + 1, v) for k, v in sorted(compressed_snaps.items())]
 
     return {
         "video_path": playable_path,
@@ -449,7 +395,6 @@ if "results" in st.session_state:
     res = st.session_state["results"]
     strokes = res["strokes"]
 
-    # Top KPI Summary Row
     avg_score = int(np.mean([s["score"] for s in strokes])) if strokes else 0
     k1, k2, k3, k4 = st.columns(4)
     k1.metric("Output Format", "1280×720 @ 60 FPS")
@@ -480,11 +425,12 @@ if "results" in st.session_state:
 
                     c_img, c_text = st.columns([1.15, 1.35])
                     with c_img:
-                        st.image(
-                            s["impact_image"],
-                            caption=f"Stroke #{s['stroke_num']} Contact Frame ({s['timestamp']})",
-                            use_container_width=True
-                        )
+                        if s["impact_jpeg"]:
+                            st.image(
+                                s["impact_jpeg"],
+                                caption=f"Stroke #{s['stroke_num']} Contact Frame ({s['timestamp']})",
+                                use_container_width=True
+                            )
                     with c_text:
                         m_a, m_b, m_c = st.columns(3)
                         m_a.metric("Knee Angle", f"{int(s['knee_angle'])}°", "Optimal" if s["knee_angle"] <= 165 else "Too Straight", delta_color="normal" if s["knee_angle"] <= 165 else "inverse")
@@ -526,14 +472,14 @@ if "results" in st.session_state:
                 max_value=len(res["key_frames"]) - 1,
                 value=len(res["key_frames"]) // 2
             )
-            f_num, f_img = res["key_frames"][selected_idx]
-            st.image(f_img, caption=f"Frame #{f_num} | 720p Skeletal & Swing-Path Overlay", use_container_width=True)
+            f_num, f_jpeg = res["key_frames"][selected_idx]
+            st.image(f_jpeg, caption=f"Frame #{f_num} | 720p Skeletal & Swing-Path Overlay", use_container_width=True)
 
     with tab3:
         st.subheader("Client Session Report")
         if strokes:
             report_lines = [
-                f"COURTVISION AI - TENNIS BIOMECHANICS REPORT",
+                "COURTVISION AI - TENNIS BIOMECHANICS REPORT",
                 f"Player: {player_name} | Dominant Hand: {dominant_hand} | Stroke: {stroke_type}",
                 f"Video Standard: 1280x720 (720p) @ 60 FPS | Average Score: {avg_score}/100",
                 "-" * 60
