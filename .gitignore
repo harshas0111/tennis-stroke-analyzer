@@ -1,8 +1,7 @@
-﻿.venv/
+.venv/
 venv/
 __pycache__/
 *.mp4
 *.mov
 *.avi
-*.task
 .env
